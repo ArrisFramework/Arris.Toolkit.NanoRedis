@@ -6,7 +6,20 @@ use Redis;
 
 interface RedisClientInterface
 {
-    public function __construct(string $host = 'localhost', int $port = 6379, ?int $database = 0, ?string $auth = null, bool $enabled = true);
+    public const SERIALIZER_JSON    = 'json';
+    public const SERIALIZER_NATIVE  = 'native';
+    public const SERIALIZER_SYMFONY = 'symfony';
+    public const SERIALIZER_CUSTOM  = 'custom';
+
+    public function __construct(
+        string $host = 'localhost',
+        int $port = 6379,
+        ?int $database = 0,
+        ?string $auth = null,
+        bool $enabled = true,
+        string $serializer = self::SERIALIZER_JSON
+    );
+
     public function setHost($host = null):RedisClient;
     public function setPort($port = null):RedisClient;
     public function setDatabase($database = null):RedisClient;
@@ -36,6 +49,18 @@ interface RedisClientInterface
     public function getLastError(): ?string;
 
     public function close(): void;
+
+    public function setSerializer(
+        string|callable $arg1,
+        string|callable|null $arg2 = null,
+        string|callable|null $arg3 = null
+    ): RedisClient;
+
+    public function getSerializer(): string;
+
+    public function setNativeAllowedClasses(array|bool $allowedClasses): RedisClient;
+
+    public function setSymfonySerializer(object $serializer, string $type, array $context = []): RedisClient;
 
     public function setJSONEncodeFlags(int $flags = JSON_NUMERIC_CHECK | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES): void;
 }

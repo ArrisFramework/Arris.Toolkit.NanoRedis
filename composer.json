@@ -20,7 +20,10 @@
         "ext-redis": "*"
     },
     "require-dev": {
-        "phpunit/phpunit": "^8"
+        "phpunit/phpunit": "^11.5"
+    },
+    "suggest": {
+        "symfony/serializer": "Optional, for SERIALIZER_SYMFONY adapter (^6.4 || ^7.0)"
     },
     "scripts": {
         "test": "phpunit --testdox tests"

@@ -4,6 +4,11 @@ declare(strict_types=1);
 
 namespace Arris\Toolkit;
 
+use Arris\Toolkit\Serializer\CallbackSerializer;
+use Arris\Toolkit\Serializer\JsonSerializer;
+use Arris\Toolkit\Serializer\NativeSerializer;
+use Arris\Toolkit\Serializer\SerializerInterface;
+use Arris\Toolkit\Serializer\SymfonySerializer;
 use Redis;
 use RedisException;
 
@@ -52,15 +57,41 @@ class RedisClient implements RedisClientInterface
     /**
      * @var int
      */
-    private int $jsonFlags = JSON_NUMERIC_CHECK | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES;
+    private int $jsonFlags = JsonSerializer::DEFAULT_FLAGS;
+
+    /**
+     * @var SerializerInterface
+     */
+    private SerializerInterface $serializer;
+
+    /**
+     * @var string
+     */
+    private string $serializerMode = self::SERIALIZER_JSON;
+
+    /**
+     * @var array<class-string>|bool
+     */
+    private array|bool $nativeAllowedClasses = true;
+
+    /**
+     * @var SymfonySerializer|null
+     */
+    private ?SymfonySerializer $symfonySerializer = null;
 
     /**
      * Конструктор. Задает параметры.
      *
      * @throws RedisClientException
      */
-    public function __construct(string $host = 'localhost', int $port = 6379, ?int $database = 0, ?string $auth = null, bool $enabled = true)
-    {
+    public function __construct(
+        string $host = 'localhost',
+        int $port = 6379,
+        ?int $database = 0,
+        ?string $auth = null,
+        bool $enabled = true,
+        string $serializer = self::SERIALIZER_JSON
+    ) {
         // test extension
         // @codeCoverageIgnoreStart
         if (!extension_loaded('redis')) {
@@ -75,6 +106,8 @@ class RedisClient implements RedisClientInterface
         $this->enabled = $enabled;
 
         $this->client = new Redis();
+        $this->serializer = new JsonSerializer($this->jsonFlags);
+        $this->setSerializer($serializer);
     }
 
     /**
@@ -155,7 +188,7 @@ class RedisClient implements RedisClientInterface
 
         if (!$this->client->isConnected()) {
             try {
-                $this->client->connect($this->host, $this->port);
+                @$this->client->connect($this->host, $this->port);
 
                 // AUTH строго до SELECT: при requirepass любой SELECT (даже 0)
                 // вернёт NOAUTH, если пароль ещё не предъявлен.
@@ -241,13 +274,11 @@ class RedisClient implements RedisClientInterface
 
         $this->tryConnect();
 
-        if (is_array($value)) {
-            $value = json_encode($value, flags: $this->jsonFlags);
-        }
+        $encoded = $this->serializer->encode($value);
 
         return  null === $timeout
-            ? $this->client->set($key, $value)
-            : $this->client->setex($key, $timeout, $value);
+            ? $this->client->set($key, $encoded)
+            : $this->client->setex($key, $timeout, $encoded);
     }
 
     /**
@@ -301,10 +332,7 @@ class RedisClient implements RedisClientInterface
         $r = $this->client->get($key);
 
         if (false !== $r && $decodeJSON) {
-            $r = json_decode($r, true);
-            if (JSON_ERROR_NONE !== json_last_error()) {
-                throw new RedisClientException('JSON decode failed: '.json_last_error_msg(), 3000);
-            }
+            $r = $this->serializer->decode($r);
         }
 
         return $r;
@@ -327,8 +355,8 @@ class RedisClient implements RedisClientInterface
 
         $this->tryConnect();
 
-        // Если ключ содержит символы маскировки (например, *)
-        if (str_contains($key, '*')) {
+        // Если ключ содержит символы маскировки (например, *, ?, [...])
+        if (strpbrk($key, '*?[') !== false) {
             $result = [];
             $iterator = null;
 
@@ -341,12 +369,7 @@ class RedisClient implements RedisClientInterface
 
                     foreach ($keys as $i => $k) {
                         if (false !== $values[$i]) {
-                            $value = $decodeJSON ? json_decode($values[$i], true) : $values[$i];
-
-                            if ($decodeJSON && JSON_ERROR_NONE !== json_last_error()) {
-                                throw new RedisClientException('JSON decode failed: '.json_last_error_msg(), 3000);
-                            }
-
+                            $value = $decodeJSON ? $this->serializer->decode($values[$i]) : $values[$i];
                             $result[$k] = $value;
                         }
                     }
@@ -364,10 +387,7 @@ class RedisClient implements RedisClientInterface
         $r = $this->client->get($key);
 
         if (false !== $r && $decodeJSON) {
-            $r = json_decode($r, true);
-            if (JSON_ERROR_NONE !== json_last_error()) {
-                throw new RedisClientException('JSON decode failed: '.json_last_error_msg(), 3000);
-            }
+            $r = $this->serializer->decode($r);
         }
 
         return $r;
@@ -522,6 +542,121 @@ class RedisClient implements RedisClientInterface
         if ($this->client->isConnected()) {
             $this->client->close();
         }
+        $this->is_connected = false;
+    }
+
+    /**
+     * Устанавливает сериализатор значений.
+     *
+     * Формы вызова:
+     *  - setSerializer('json'|'native'|'symfony')
+     *  - setSerializer(callable $encoder, callable $decoder)
+     *  - setSerializer(string $mode, callable $encoder, callable $decoder)
+     *
+     * @throws \InvalidArgumentException
+     */
+    public function setSerializer(
+        string|callable $arg1,
+        string|callable|null $arg2 = null,
+        string|callable|null $arg3 = null
+    ): RedisClient {
+        $argc = func_num_args();
+
+        if ($argc < 1 || $argc > 3) {
+            throw new \InvalidArgumentException('setSerializer() expects 1, 2 or 3 arguments');
+        }
+
+        if ($argc === 1) {
+            if (!is_string($arg1)) {
+                throw new \InvalidArgumentException('Single-argument setSerializer() expects a serializer name');
+            }
+
+            switch ($arg1) {
+                case self::SERIALIZER_JSON:
+                    $this->serializer = new JsonSerializer($this->jsonFlags);
+                    $this->serializerMode = self::SERIALIZER_JSON;
+                    return $this;
+
+                case self::SERIALIZER_NATIVE:
+                    $this->serializer = new NativeSerializer($this->nativeAllowedClasses);
+                    $this->serializerMode = self::SERIALIZER_NATIVE;
+                    return $this;
+
+                case self::SERIALIZER_SYMFONY:
+                    if ($this->symfonySerializer === null) {
+                        if (!class_exists(\Symfony\Component\Serializer\Serializer::class)
+                            && !interface_exists(\Symfony\Component\Serializer\SerializerInterface::class)
+                        ) {
+                            throw new \InvalidArgumentException('symfony/serializer is not installed');
+                        }
+                        throw new \InvalidArgumentException(
+                            'SERIALIZER_SYMFONY must be configured via setSymfonySerializer()'
+                        );
+                    }
+                    $this->serializer = $this->symfonySerializer;
+                    $this->serializerMode = self::SERIALIZER_SYMFONY;
+                    return $this;
+
+                default:
+                    throw new \InvalidArgumentException('Unknown serializer: '.$arg1);
+            }
+        }
+
+        if ($argc === 2) {
+            $this->setSerializerPair(self::SERIALIZER_CUSTOM, $arg1, $arg2);
+            return $this;
+        }
+
+        if (!is_string($arg1) || $arg1 === '') {
+            throw new \InvalidArgumentException('Three-argument setSerializer() expects a non-empty mode name');
+        }
+
+        $this->setSerializerPair($arg1, $arg2, $arg3);
+        return $this;
+    }
+
+    /**
+     * @throws \InvalidArgumentException
+     */
+    private function setSerializerPair(string $mode, mixed $encoder, mixed $decoder): void
+    {
+        if (!is_callable($encoder)) {
+            throw new \InvalidArgumentException('Serializer encoder must be callable');
+        }
+        if (!is_callable($decoder)) {
+            throw new \InvalidArgumentException('Serializer decoder must be callable');
+        }
+
+        $this->serializer = new CallbackSerializer($encoder, $decoder);
+        $this->serializerMode = $mode;
+    }
+
+    public function getSerializer(): string
+    {
+        return $this->serializerMode;
+    }
+
+    /**
+     * @param array<class-string>|bool $allowedClasses
+     */
+    public function setNativeAllowedClasses(array|bool $allowedClasses): RedisClient
+    {
+        $this->nativeAllowedClasses = $allowedClasses;
+
+        if ($this->serializer instanceof NativeSerializer) {
+            $this->serializer->setAllowedClasses($allowedClasses);
+        }
+
+        return $this;
+    }
+
+    public function setSymfonySerializer(object $serializer, string $type, array $context = []): RedisClient
+    {
+        $this->symfonySerializer = new SymfonySerializer($serializer, $type, $context);
+        $this->serializer = $this->symfonySerializer;
+        $this->serializerMode = self::SERIALIZER_SYMFONY;
+
+        return $this;
     }
 
     /**
@@ -533,6 +668,10 @@ class RedisClient implements RedisClientInterface
     public function setJSONEncodeFlags(int $flags = JSON_NUMERIC_CHECK | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES): void
     {
         $this->jsonFlags = $flags;
+
+        if ($this->serializer instanceof JsonSerializer) {
+            $this->serializer->setFlags($flags);
+        }
     }
 
 }
